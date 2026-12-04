@@ -313,33 +313,49 @@ impl WindowManager {
 
                 // An application that komorebi brings to the front says so some time later, often
                 // after komorebi has moved on to another. Moving focus or workspace to follow that
-                // is moving it back to where it was, so it is only followed while the application
-                // is still the one in front.
+                // is moving it back to where it was, so a report is not followed once komorebi has
+                // put another application in front: `overtaken`.
                 //
-                // That also covers what this branch used to turn away on its own: a main-window
-                // change made from the background. Measured on Rider: a modal dialog (Settings,
-                // New Solution) left open on another workspace re-announces itself every second
-                // or two, and each one dragged the user back to it. Brave was measured announcing
-                // its main window 27ms before the NSWorkspace activation that brought it forward;
-                // declining that costs nothing, because declining starts no cooldown and records
-                // no focus, and the activation reports that follow arrive once it is in front.
+                // Only when komorebi put it there. A report about an application that is not in
+                // front is otherwise what opening one from a launcher looks like: the launcher is
+                // still on its way out when the report is handled. Asking which window was in
+                // front was measured declining every one of those (see
+                // `focus_change_is_the_user_asking`), and this reads the same attribute.
                 //
-                // And it is what keeps komorebi on the workspace after handing focus back when a
-                // window here closes (see `hand_focus_back_after_closing`): the application macOS
-                // brought forward is no longer in front when its report is handled.
-                //
-                // This asks which application is in front, not which window. Asking for the
-                // window was measured declining every application opened from a launcher (see
-                // `focus_change_is_the_user_asking`); the application has not been measured that
-                // way. Grep marker: `not following`.
+                // `overtaken` also keeps komorebi on the workspace once it has handed focus back
+                // after a window here closed (see `hand_focus_back_after_closing`), against the
+                // report of the application macOS brought forward meanwhile.
                 let frontmost = MacosApi::frontmost_process_id();
                 let stale = is_stale_focus_notification(frontmost, process_id);
-                if stale {
+                let overtaken = stale
+                    && frontmost.is_some_and(workspace_reconciliator::recently_focused_application);
+                if overtaken {
                     tracing::warn!(
-                        "not following {notification} for process {process_id}: process {} is in front",
+                        "not following {notification} for process {process_id}: komorebi has since put process {} in front",
                         frontmost.unwrap_or_default()
                     );
                 }
+
+                // Nor is a main-window change in an application that is not in front, whoever
+                // put what is in front there, followed to another workspace. That report says
+                // which window the application considers its main one, not that anything came
+                // forward: a real activation also reports AXApplicationActivated and the
+                // NSWorkspace activation, which still reconcile. Measured on Rider: a modal
+                // dialog (Settings, New Solution) left open on another workspace re-announces
+                // itself every second or two, and each one dragged the user back to it.
+                //
+                // This does race a real activation: Brave was measured announcing its main
+                // window 27ms before the NSWorkspace activation that brought it forward, and was
+                // declined as background. That costs nothing, because declining starts no
+                // cooldown and records no focus -- the activation reports that follow still do
+                // the following.
+                let background_main_window_change = stale
+                    && matches!(
+                        notification,
+                        SystemNotification::Accessibility(
+                            AccessibilityNotification::AXMainWindowChanged
+                        )
+                    );
 
                 if let Some(window_id) = application.main_window_id()
                     && let Some(element) = application.main_window()
@@ -545,7 +561,7 @@ impl WindowManager {
                                             }
                                     }
                                 } else if should_refocus_container(
-                                    stale,
+                                    overtaken,
                                     is_on_current_workspace,
                                     activation_of_focused_application,
                                 ) {
@@ -581,9 +597,10 @@ impl WindowManager {
                         // seen. Before following it anywhere, ask the workspace itself --
                         // see `workspace_still_holds_window`.
                         //
-                        // And not for a report that is `stale` -- see there.
+                        // And not for a report `overtaken` by komorebi's own focus, nor for a
+                        // `background_main_window_change` -- see each.
                         if should_follow_focus_to_workspace(
-                            stale,
+                            overtaken,
                             is_on_current_workspace,
                             is_known.is_some(),
                             activation_of_focused_application,
@@ -595,40 +612,46 @@ impl WindowManager {
                             )
                             && self.focus_change_is_the_user_asking()
                         {
-                            // Name the window this was decided on, not the one the
-                            // report arrived with.
-                            //
-                            // AXApplicationActivated is about an application, so it
-                            // arrives naming no window, and the reconciliator takes a
-                            // trigger that names no window for one that has outlived
-                            // it: it declines, and starts its cooldown. The NSWorkspace
-                            // activation for the same click, which does name the
-                            // window, lands inside that cooldown and is thrown away.
-                            // macOS delivers the two in no fixed order, so opening a
-                            // link in a browser that lives on another workspace
-                            // followed it when the NSWorkspace report won the race and
-                            // did nothing at all when it lost. Measured over two days:
-                            // every one of the 32 workspace changes made here was
-                            // raised by an NSWorkspace or a main-window report, all 4
-                            // activation reports that reached the reconciliator were
-                            // declined, and nothing was raised after any of them. One
-                            // was a link from VS Code into Brave, and the user went
-                            // through four workspaces looking for it; three more links
-                            // that morning arrived the other way round and followed.
-                            //
-                            // `window_id` is the application's main window, just checked
-                            // against the workspace being followed to, so it is also
-                            // the window to hand focus to on arrival.
-                            workspace_reconciliator::send_notification(
-                                m_idx,
-                                w_idx,
-                                WindowManagerEvent::FocusChange(
-                                    notification,
-                                    process_id,
-                                    Some(window_id),
-                                ),
-                            );
-                            needs_reconciliation = true;
+                            if background_main_window_change {
+                                tracing::warn!(
+                                    "RECONCILE declined: {application_name} changed main window {window_id} from the background; staying put"
+                                );
+                            } else {
+                                // Name the window this was decided on, not the one the
+                                // report arrived with.
+                                //
+                                // AXApplicationActivated is about an application, so it
+                                // arrives naming no window, and the reconciliator takes a
+                                // trigger that names no window for one that has outlived
+                                // it: it declines, and starts its cooldown. The NSWorkspace
+                                // activation for the same click, which does name the
+                                // window, lands inside that cooldown and is thrown away.
+                                // macOS delivers the two in no fixed order, so opening a
+                                // link in a browser that lives on another workspace
+                                // followed it when the NSWorkspace report won the race and
+                                // did nothing at all when it lost. Measured over two days:
+                                // every one of the 32 workspace changes made here was
+                                // raised by an NSWorkspace or a main-window report, all 4
+                                // activation reports that reached the reconciliator were
+                                // declined, and nothing was raised after any of them. One
+                                // was a link from VS Code into Brave, and the user went
+                                // through four workspaces looking for it; three more links
+                                // that morning arrived the other way round and followed.
+                                //
+                                // `window_id` is the application's main window, just checked
+                                // against the workspace being followed to, so it is also
+                                // the window to hand focus to on arrival.
+                                workspace_reconciliator::send_notification(
+                                    m_idx,
+                                    w_idx,
+                                    WindowManagerEvent::FocusChange(
+                                        notification,
+                                        process_id,
+                                        Some(window_id),
+                                    ),
+                                );
+                                needs_reconciliation = true;
+                            }
                         }
                     }
                 } else {
@@ -643,7 +666,7 @@ impl WindowManager {
                     if let Some(window_id) = event.window_id()
                         && let Some((m_idx, w_idx)) = self.known_window_ids.get(&window_id).cloned()
                         && should_follow_focus_to_workspace(
-                            stale,
+                            overtaken || background_main_window_change,
                             self.focused_workspace()?.contains_window(window_id),
                             true,
                             activation_of_focused_application,

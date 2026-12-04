@@ -155,6 +155,17 @@ pub fn focus_was_ours(window_id: u32, process_id: i32) -> bool {
         .any(|focus| focus.process_id == process_id && focus.at.elapsed() <= BURST_LIFETIME)
 }
 
+/// Whether komorebi itself focused a window of this application within the last burst.
+///
+/// Asked about whatever application is in front, not about the report being handled, so,
+/// unlike [`focus_was_ours`], it retires nothing.
+pub fn recently_focused_application(process_id: i32) -> bool {
+    FOCUS_WE_CAUSED
+        .lock()
+        .iter()
+        .any(|focus| focus.process_id == process_id && focus.at.elapsed() <= BURST_LIFETIME)
+}
+
 /// Record that the user navigated to a workspace directly.
 pub fn note_user_changed_workspace() {
     USER_WORKSPACE_GENERATION.fetch_add(1, Ordering::SeqCst);
