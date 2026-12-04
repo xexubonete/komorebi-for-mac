@@ -134,6 +134,11 @@ The whole point of these was a workspace change that felt slow.
   while the border moves. Here the application is activated the usual way, and the window
   server is only asked when that activation has not landed 200ms later (`FOCUS activation`
   in the log).
+- The input tap never waits on another application. While its callback runs, macOS holds
+  back every key and click in the system; looking up the window in front after a click is a
+  round trip to that application, so it now happens on a thread of its own. If macOS turns
+  the tap off anyway, komorebi turns it back on (`input event tap was turned off` in the
+  log) instead of silently losing drags, resizes and reaping.
 
 ---
 
