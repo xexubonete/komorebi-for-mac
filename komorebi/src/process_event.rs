@@ -312,46 +312,34 @@ impl WindowManager {
                 let mut needs_reconciliation = false;
 
                 // An application that komorebi brings to the front says so some time later, often
-                // after komorebi has moved on to another. Moving focus to follow that is moving it
-                // back to where it was, so the focus on this workspace only follows a report while
-                // its application is still the one in front.
+                // after komorebi has moved on to another. Moving focus or workspace to follow that
+                // is moving it back to where it was, so it is only followed while the application
+                // is still the one in front.
+                //
+                // That also covers what this branch used to turn away on its own: a main-window
+                // change made from the background. Measured on Rider: a modal dialog (Settings,
+                // New Solution) left open on another workspace re-announces itself every second
+                // or two, and each one dragged the user back to it. Brave was measured announcing
+                // its main window 27ms before the NSWorkspace activation that brought it forward;
+                // declining that costs nothing, because declining starts no cooldown and records
+                // no focus, and the activation reports that follow arrive once it is in front.
+                //
+                // And it is what keeps komorebi on the workspace after handing focus back when a
+                // window here closes (see `hand_focus_back_after_closing`): the application macOS
+                // brought forward is no longer in front when its report is handled.
+                //
+                // This asks which application is in front, not which window. Asking for the
+                // window was measured declining every application opened from a launcher (see
+                // `focus_change_is_the_user_asking`); the application has not been measured that
+                // way. Grep marker: `not following`.
                 let frontmost = MacosApi::frontmost_process_id();
                 let stale = is_stale_focus_notification(frontmost, process_id);
                 if stale {
                     tracing::warn!(
-                        "{notification} for process {process_id} is out of date: process {} is in front",
+                        "not following {notification} for process {process_id}: process {} is in front",
                         frontmost.unwrap_or_default()
                     );
                 }
-
-                // Following a report to another workspace turns away less than `stale` does:
-                // only a main-window change in an application that is not in front.
-                //
-                // That report says which window the application considers its main one, not
-                // that anything came forward: a real activation also reports
-                // AXApplicationActivated and the NSWorkspace activation, which still
-                // reconcile. Measured on Rider: a modal dialog (Settings, New Solution) left
-                // open on another workspace re-announces itself every second or two, and each
-                // one dragged the user back to it. This does race a real activation: Brave was
-                // measured announcing its main window 27ms before the NSWorkspace activation
-                // that brought it forward, and was declined as background. That costs nothing,
-                // because declining starts no cooldown and records no focus -- the activation
-                // reports that follow still do the following.
-                //
-                // An activation is followed whatever is in front. Asking what is in front was
-                // measured declining every application opened from a launcher (see
-                // `focus_change_is_the_user_asking`), and the late echoes of komorebi's own
-                // focus that `stale` guards against are already recognised on the way to
-                // another workspace: `workspace_reconciliator::focus_was_ours`, and the
-                // user-navigation generation that drops a reconciliation the user has since
-                // navigated past.
-                let background_main_window_change = stale
-                    && matches!(
-                        notification,
-                        SystemNotification::Accessibility(
-                            AccessibilityNotification::AXMainWindowChanged
-                        )
-                    );
 
                 if let Some(window_id) = application.main_window_id()
                     && let Some(element) = application.main_window()
@@ -593,11 +581,9 @@ impl WindowManager {
                         // seen. Before following it anywhere, ask the workspace itself --
                         // see `workspace_still_holds_window`.
                         //
-                        // And not for a main-window change in an application that is not
-                        // in front: see `background_main_window_change`. Other reports that
-                        // are `stale` are still followed to their workspace -- see there.
+                        // And not for a report that is `stale` -- see there.
                         if should_follow_focus_to_workspace(
-                            background_main_window_change,
+                            stale,
                             is_on_current_workspace,
                             is_known.is_some(),
                             activation_of_focused_application,
@@ -657,7 +643,7 @@ impl WindowManager {
                     if let Some(window_id) = event.window_id()
                         && let Some((m_idx, w_idx)) = self.known_window_ids.get(&window_id).cloned()
                         && should_follow_focus_to_workspace(
-                            background_main_window_change,
+                            stale,
                             self.focused_workspace()?.contains_window(window_id),
                             true,
                             activation_of_focused_application,
@@ -1532,9 +1518,6 @@ fn is_activation_of_application(
 /// window it names. Not when the notification is stale, nor when the window is already on the
 /// workspace that is showing, nor when it is only the application saying which of its windows is
 /// its main one.
-///
-/// The FocusChange handler passes `background_main_window_change` as `stale`: only a main-window
-/// change from the background is too stale to follow to another workspace. See there.
 fn should_follow_focus_to_workspace(
     stale: bool,
     is_on_current_workspace: bool,
