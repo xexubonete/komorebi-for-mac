@@ -376,41 +376,52 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
 
             // the window that came to the front is the one to focus, and not whichever one the
             // workspace had focused when it was last in view
-            if let Some(window_id) = notification.triggered_by.window_id()
-                && let Ok(workspace) = wm.focused_workspace_mut()
-                && let Err(error) = workspace.focus_container_by_window(window_id)
-            {
-                tracing::debug!("not focusing window {window_id} on reconciliation: {error}");
-            }
+            //
+            // Only hand focus over when the trigger is on the workspace we just arrived at.
+            //
+            // The point of focusing here is Cmd+Tab: the window being switched to lives on
+            // another space, and it should end up genuinely focused rather than leaving focus
+            // on whichever container was selected before. The guard above establishes that
+            // komorebi manages it somewhere; this establishes that it is *here*. Without the
+            // second half, focus_container_by_window finds nothing, focused_container is still
+            // whatever was selected a moment ago, and we pull focus onto that instead -- the
+            // window the user just reached for loses focus roughly 25ms after appearing.
+            let trigger_is_here = match notification.triggered_by.window_id() {
+                Some(window_id) => match wm.focused_workspace_mut() {
+                    Ok(workspace) => match workspace.focus_container_by_window(window_id) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::debug!(
+                                "not focusing window {window_id} on reconciliation: {error}"
+                            );
+                            false
+                        }
+                    },
+                    Err(_) => false,
+                },
+                None => false,
+            };
 
+            // Focused once, below, after the workspace is laid out and the others parked: the
+            // load would otherwise focus the same window first, a second full round trip.
             if let Some(monitor) = wm.focused_monitor_mut() {
-                monitor.load_focused_workspace(mouse_follows_focus)?;
+                if trigger_is_here {
+                    monitor.load_focused_workspace_without_taking_focus(mouse_follows_focus)?;
+                } else {
+                    monitor.load_focused_workspace(mouse_follows_focus)?;
+                }
             }
 
-            if let Some(window_id) = notification.triggered_by.window_id() {
-                // Only hand focus over when the trigger is on the workspace we just
-                // arrived at.
-                //
-                // The point of focusing here is Cmd+Tab: the window being switched to
-                // lives on another space, and it should end up genuinely focused rather
-                // than leaving focus on whichever container was selected before. The
-                // guard above establishes that komorebi manages it somewhere; this
-                // establishes that it is *here*. Without the second half,
-                // focus_container_by_window finds nothing, focused_container is still
-                // whatever was selected a moment ago, and we pull focus onto that
-                // instead -- the window the user just reached for loses focus roughly
-                // 25ms after appearing.
-                let trigger_is_here = wm.focused_workspace_mut().is_ok_and(|workspace| {
-                    workspace.focus_container_by_window(window_id).is_ok()
-                });
-
-                if trigger_is_here
-                    && let Ok(workspace) = wm.focused_workspace()
-                    && let Some(container) = workspace.focused_container()
-                    && let Some(window) = container.focused_window()
-                {
-                    let _ = window.focus(mouse_follows_focus);
-                }
+            // Selected again first: laying the workspace out prunes empty containers, which can
+            // shift the selection off the trigger.
+            if trigger_is_here
+                && let Some(window_id) = notification.triggered_by.window_id()
+                && let Ok(workspace) = wm.focused_workspace_mut()
+                && workspace.focus_container_by_window(window_id).is_ok()
+                && let Some(container) = workspace.focused_container()
+                && let Some(window) = container.focused_window()
+            {
+                let _ = window.focus(mouse_follows_focus);
             }
 
             crate::border_manager::event_tx()
