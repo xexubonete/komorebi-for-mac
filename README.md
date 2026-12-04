@@ -32,6 +32,11 @@ on a real desk with a laptop screen and an external monitor.
   held through a lock and the latch lifts only once the model is whole again.
 - **Startup pulls windows out of macOS full screen** before enumerating them, instead of
   leaving them in a space komorebi can't reach.
+- **Startup adopts windows whose top edge is at the very top of the screen.** Its first pass
+  dropped every window at y = 0, meant for the menu bar. But that is also where hidden
+  workspaces are parked, and where an app that relaunched while parked reopens its window
+  (0,0, over the bar) — WhatsApp after an update while the lid was closed — so a restart
+  never managed them. The test now applies only to the levels the menu bar lives on.
 - **Swapping displays keeps every window on its workspace.** With the lid closed, the TV
   and the built-in panel take turns: one goes, the other comes, and the count stays at one.
   Upstream took a matching count to mean nothing had changed and kept laying windows out

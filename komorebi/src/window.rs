@@ -84,6 +84,7 @@ use objc2_core_foundation::CGSize;
 use objc2_core_graphics::kCGWindowAlpha;
 use objc2_core_graphics::kCGWindowBounds;
 use objc2_core_graphics::kCGWindowName;
+use objc2_core_graphics::kCGWindowLayer;
 use objc2_core_graphics::kCGWindowNumber;
 use objc2_core_graphics::kCGWindowOwnerName;
 use objc2_core_graphics::kCGWindowOwnerPID;
@@ -436,6 +437,8 @@ pub struct WindowInfo {
     pub owner_pid: i32,
     owner_name: String,
     alpha: f32,
+    /// The window server's level for it; 0 is where ordinary application windows live.
+    layer: i32,
     bounds: WindowBounds,
     window_id: Option<u32>,
 }
@@ -483,10 +486,23 @@ impl WindowInfo {
     /// the window what kind of window it is, and to the lookup below it, which only ever
     /// matches ids the Accessibility API also knows about -- so the debris the window
     /// server reports has no way through regardless.
+    ///
+    /// It also turned away every window whose top edge is at y = 0, which is where the
+    /// menu bar and its icons sit. But y = 0 is also where komorebi parks the windows of a
+    /// workspace that is not showing (x = -(width - 1)), and where an application that
+    /// saved its frame while parked opens it again, pulled back on screen to 0,0. Those
+    /// were dropped here without a word, so a restart never managed them. On Dec 4
+    /// WhatsApp updated and relaunched itself a second after the lid closed, while
+    /// komorebi was paused and blind to the new window; the restart on unlock skipped it,
+    /// and it sat unmanaged at 0,0 over the sketchybar strip, behind everything, until it
+    /// happened to come to the front ten minutes later. The same test is why adopting a
+    /// parked window from the session never once happened. The menu bar and its icons
+    /// live on levels of their own above ordinary windows, so the test now applies only
+    /// there: a window on the ordinary level is a window wherever its top edge is.
     pub fn validated(self) -> Option<ValidWindowInfo> {
         if let Some(window_id) = self.window_id
             && self.alpha != 0.0
-            && self.bounds.y != 0.0
+            && (self.layer == 0 || self.bounds.y != 0.0)
             && self.bounds.height != 0.0
         {
             let name = self.name.unwrap_or_default();
@@ -1951,6 +1967,9 @@ impl From<&CFDictionary> for WindowInfo {
                 alpha: cf_dictionary_value::<CFNumber>(value, kCGWindowAlpha)
                     .and_then(|s| s.as_ref().as_f32())
                     .expect("window must have an alpha value"),
+                layer: cf_dictionary_value::<CFNumber>(value, kCGWindowLayer)
+                    .and_then(|s| s.as_ref().as_i32())
+                    .expect("window must have a layer"),
 
                 bounds: if let Some(dict) =
                     cf_dictionary_value::<CFDictionary>(value, kCGWindowBounds).as_ref()
@@ -2529,4 +2548,45 @@ pub fn should_act_individual(
     }
 
     should_act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reported(layer: i32, x: f32, y: f32) -> WindowInfo {
+        WindowInfo {
+            window_id: Some(3508),
+            alpha: 1.0,
+            layer,
+            bounds: WindowBounds {
+                x,
+                y,
+                width: 1676.0,
+                height: 1026.0,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_ordinary_window_with_its_top_edge_at_zero_is_kept() {
+        // WhatsApp on Dec 4, reopened at 0,0 after relaunching while komorebi was paused.
+        assert!(reported(0, 0.0, 0.0).validated().is_some());
+        // Parked beside the screen by komorebi, which is also at y = 0.
+        assert!(reported(0, -1675.0, 0.0).validated().is_some());
+    }
+
+    #[test]
+    fn what_sits_at_zero_above_or_below_ordinary_windows_is_still_dropped() {
+        // A menu bar icon.
+        assert!(reported(25, 1420.0, 0.0).validated().is_none());
+        // sketchybar.
+        assert!(reported(-20, 0.0, 0.0).validated().is_none());
+    }
+
+    #[test]
+    fn a_window_below_the_top_edge_is_kept_on_any_level() {
+        assert!(reported(3, 100.0, 22.0).validated().is_some());
+    }
 }
