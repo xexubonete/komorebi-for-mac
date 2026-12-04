@@ -200,6 +200,7 @@ impl MacosApi {
         let mut updated = false;
 
         for device in all_devices {
+            // Display ids change when a display is reconnected, the serial number does not
             for monitor in wm.monitors_mut() {
                 if monitor.serial_number_id == device.serial_number_id {
                     monitor.id = device.id;
@@ -732,23 +733,6 @@ impl MacosApi {
         }
     }
 
-    /// The process that owns keyboard focus, asked of Accessibility rather than AppKit so
-    /// it is current on any thread.
-    pub fn foreground_process_id() -> Option<i32> {
-        unsafe {
-            let syswide = AXUIElement::new_system_wide();
-            let app = AccessibilityApi::copy_attribute_value::<AXUIElement>(
-                &syswide,
-                kAXFocusedApplicationAttribute,
-            )?;
-
-            let mut process_id = 0;
-            app.pid(NonNull::from_mut(&mut process_id));
-
-            (process_id != 0).then_some(process_id)
-        }
-    }
-
     pub fn foreground_window() -> Option<CFRetained<AXUIElement>> {
         unsafe {
             let syswide = AXUIElement::new_system_wide();
@@ -777,6 +761,23 @@ impl MacosApi {
     /// the paths that are about to move focus or the desktop, not on every event.
     pub fn foreground_is_native_fullscreen() -> bool {
         Self::foreground_window().is_some_and(|window| Self::is_native_fullscreen(&window))
+    }
+
+    /// The process id of the application that is in front right now, as the accessibility API
+    /// says, or `None` if it will not say
+    pub fn frontmost_process_id() -> Option<i32> {
+        unsafe {
+            let syswide = AXUIElement::new_system_wide();
+            let app = AccessibilityApi::copy_attribute_value::<AXUIElement>(
+                &syswide,
+                kAXFocusedApplicationAttribute,
+            )?;
+
+            let mut pid = 0;
+            app.pid(NonNull::from_mut(&mut pid));
+
+            (pid != 0).then_some(pid)
+        }
     }
 
     pub fn cursor_pos() -> CGPoint {

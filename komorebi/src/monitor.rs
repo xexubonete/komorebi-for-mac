@@ -173,6 +173,17 @@ impl Monitor {
     }
 
     /// Updates the `globals` field of workspace with index `workspace_idx`
+    /// Give every workspace the work area of this monitor, not only the focused one
+    ///
+    /// A workspace that is put away is hidden on the display that its work area is on, so after
+    /// the display of a monitor changes, the workspaces that are not showing would be hidden on
+    /// the display that is gone, and their windows would be left in view.
+    pub fn update_all_workspace_globals(&mut self, offset: Option<Rect>) {
+        for idx in 0..self.workspaces().len() {
+            self.update_workspace_globals(idx, offset);
+        }
+    }
+
     pub fn update_workspace_globals(&mut self, workspace_idx: usize, offset: Option<Rect>) {
         let container_padding = self
             .container_padding
@@ -287,7 +298,7 @@ impl Monitor {
         // first was batched, so the incoming windows arrived together and then the
         // outgoing ones left one at a time behind them. Held across all three, the screen
         // shows the old workspace, then the new one, and nothing in between.
-        let _screen = crate::skylight::hold_screen_still();
+        let screen = crate::skylight::hold_screen_still();
 
         let mut stage_layout = std::time::Duration::ZERO;
         let mut stage_focus = std::time::Duration::ZERO;
@@ -341,8 +352,6 @@ impl Monitor {
             }
 
             stage_focus = t.elapsed();
-
-            workspace.apply_wallpaper(monitor_id, &monitor_wp)?;
         }
 
         // Every workspace being left, parked in one batch.
@@ -365,6 +374,14 @@ impl Monitor {
         let hidden_windows = to_hide.len();
         crate::workspace::hide_in_parallel(to_hide, hiding_position);
         let stage_hide = t.elapsed();
+
+        // The screen has what it needs to show, and a wallpaper can take a while (it can
+        // generate a theme), so it is put up after the screen is let go.
+        drop(screen);
+
+        if let Some(workspace) = self.workspaces_mut().get_mut(focused_idx) {
+            workspace.apply_wallpaper(monitor_id, &monitor_wp)?;
+        }
 
         tracing::warn!(
             "TIMING workspace-change total={}ms layout={}ms focus={}ms hide={}ms ({} windows hidden)",

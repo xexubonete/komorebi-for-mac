@@ -283,6 +283,14 @@ fn lay_out_for_new_geometry(wm: &Arc<Mutex<WindowManager>>) {
                 );
             }
 
+            // Every workspace, not only the one in view, so that none of them goes on
+            // describing the display that has gone: see
+            // `Monitor::update_all_workspace_globals`.
+            let offset = wm.work_area_offset;
+            for monitor in wm.monitors_mut() {
+                monitor.update_all_workspace_globals(offset);
+            }
+
             let failed = wm.lay_out_without_remembered_positions().err();
 
             if let Err(error) = border_manager::destroy_all_borders() {
@@ -811,7 +819,9 @@ pub fn handle_notifications(wm: Arc<Mutex<WindowManager>>) -> color_eyre::Result
                 // get brought back onto the screen, so we wanna make sure unfocused
                 // workspaces get hidden again
                 if initial_monitor_count != final_count {
+                    let offset = wm.work_area_offset;
                     for monitor in wm.monitors_mut() {
+                        monitor.update_all_workspace_globals(offset);
                         monitor.load_focused_workspace(mouse_follows_focus)?;
                     }
                 }

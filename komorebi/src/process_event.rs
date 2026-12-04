@@ -10,12 +10,11 @@ use crate::accessibility::AccessibilityApi;
 use crate::accessibility::error::AccessibilityApiError;
 use crate::accessibility::error::AccessibilityError;
 use crate::accessibility::notification_constants::AccessibilityNotification;
+use crate::app_kit_notification_constants::AppKitWorkspaceNotification;
 use crate::border_manager;
 use crate::core::DefaultLayout;
 use crate::core::Layout;
-use crate::core::OperationDirection;
 use crate::core::Rect;
-use crate::core::Sizing;
 use crate::core::WindowContainerBehaviour;
 use crate::core::WindowHidingPosition;
 use crate::core::config_generation::MatchingRule;
@@ -298,11 +297,61 @@ impl WindowManager {
 
         match event {
             WindowManagerEvent::FocusChange(notification, process_id, _) => {
+                let activation_of_focused_application = is_activation_of_application(
+                    notification,
+                    self.focused_window()
+                        .ok()
+                        .map(|window| window.application.process_id),
+                    process_id,
+                );
+
                 let application = self.application(process_id)?;
                 let application_name = application.name().unwrap_or_default().clone();
                 let mut should_switch_workspace_layer_to_tiling = true;
                 let mut tabbed_window = false;
                 let mut needs_reconciliation = false;
+
+                // An application that komorebi brings to the front says so some time later, often
+                // after komorebi has moved on to another. Moving focus to follow that is moving it
+                // back to where it was, so the focus on this workspace only follows a report while
+                // its application is still the one in front.
+                let frontmost = MacosApi::frontmost_process_id();
+                let stale = is_stale_focus_notification(frontmost, process_id);
+                if stale {
+                    tracing::warn!(
+                        "{notification} for process {process_id} is out of date: process {} is in front",
+                        frontmost.unwrap_or_default()
+                    );
+                }
+
+                // Following a report to another workspace turns away less than `stale` does:
+                // only a main-window change in an application that is not in front.
+                //
+                // That report says which window the application considers its main one, not
+                // that anything came forward: a real activation also reports
+                // AXApplicationActivated and the NSWorkspace activation, which still
+                // reconcile. Measured on Rider: a modal dialog (Settings, New Solution) left
+                // open on another workspace re-announces itself every second or two, and each
+                // one dragged the user back to it. This does race a real activation: Brave was
+                // measured announcing its main window 27ms before the NSWorkspace activation
+                // that brought it forward, and was declined as background. That costs nothing,
+                // because declining starts no cooldown and records no focus -- the activation
+                // reports that follow still do the following.
+                //
+                // An activation is followed whatever is in front. Asking what is in front was
+                // measured declining every application opened from a launcher (see
+                // `focus_change_is_the_user_asking`), and the late echoes of komorebi's own
+                // focus that `stale` guards against are already recognised on the way to
+                // another workspace: `workspace_reconciliator::focus_was_ours`, and the
+                // user-navigation generation that drops a reconciliation the user has since
+                // navigated past.
+                let background_main_window_change = stale
+                    && matches!(
+                        notification,
+                        SystemNotification::Accessibility(
+                            AccessibilityNotification::AXMainWindowChanged
+                        )
+                    );
 
                 if let Some(window_id) = application.main_window_id()
                     && let Some(element) = application.main_window()
@@ -507,7 +556,11 @@ impl WindowManager {
                                                 should_switch_workspace_layer_to_tiling = false;
                                             }
                                     }
-                                } else if is_on_current_workspace {
+                                } else if should_refocus_container(
+                                    stale,
+                                    is_on_current_workspace,
+                                    activation_of_focused_application,
+                                ) {
                                     workspace.focus_container_by_window(window_id)?;
                                 }
 
@@ -541,73 +594,80 @@ impl WindowManager {
                         // see `workspace_still_holds_window`.
                         //
                         // And not for a main-window change in an application that is not
-                        // in front. That report says which window the application considers
-                        // its main one, not that anything came forward: a real activation
-                        // also reports AXApplicationActivated and the NSWorkspace activation,
-                        // which still reconcile. Measured on Rider: a modal dialog (Settings,
-                        // New Solution) left open on another workspace re-announces itself
-                        // every second or two, and each one dragged the user back to it.
-                        //
-                        // This does race a real activation: Brave was measured announcing
-                        // its main window 27ms before the NSWorkspace activation that brought
-                        // it forward, and was declined here as background. That costs
-                        // nothing, because declining here starts no cooldown and records no
-                        // focus -- the activation reports that follow still do the following.
-                        if !is_on_current_workspace
-                            && let Some((m_idx, w_idx)) = is_known
+                        // in front: see `background_main_window_change`. Other reports that
+                        // are `stale` are still followed to their workspace -- see there.
+                        if should_follow_focus_to_workspace(
+                            background_main_window_change,
+                            is_on_current_workspace,
+                            is_known.is_some(),
+                            activation_of_focused_application,
+                        ) && let Some((m_idx, w_idx)) = is_known
                             && self.workspace_still_holds_window(m_idx, w_idx, window_id)
-                            && !workspace_reconciliator::focus_was_ours(window_id, event.process_id())
+                            && !workspace_reconciliator::focus_was_ours(
+                                window_id,
+                                event.process_id(),
+                            )
                             && self.focus_change_is_the_user_asking()
                         {
-                            let background_main_window_change = matches!(
-                                notification,
-                                SystemNotification::Accessibility(
-                                    AccessibilityNotification::AXMainWindowChanged
-                                )
-                            ) && MacosApi::foreground_process_id()
-                                .is_some_and(|foreground| foreground != event.process_id());
-
-                            if background_main_window_change {
-                                tracing::warn!(
-                                    "RECONCILE declined: {application_name} changed main window {window_id} from the background; staying put"
-                                );
-                            } else {
-                                // Name the window this was decided on, not the one the
-                                // report arrived with.
-                                //
-                                // AXApplicationActivated is about an application, so it
-                                // arrives naming no window, and the reconciliator takes a
-                                // trigger that names no window for one that has outlived
-                                // it: it declines, and starts its cooldown. The NSWorkspace
-                                // activation for the same click, which does name the
-                                // window, lands inside that cooldown and is thrown away.
-                                // macOS delivers the two in no fixed order, so opening a
-                                // link in a browser that lives on another workspace
-                                // followed it when the NSWorkspace report won the race and
-                                // did nothing at all when it lost. Measured over two days:
-                                // every one of the 32 workspace changes made here was
-                                // raised by an NSWorkspace or a main-window report, all 4
-                                // activation reports that reached the reconciliator were
-                                // declined, and nothing was raised after any of them. One
-                                // was a link from VS Code into Brave, and the user went
-                                // through four workspaces looking for it; three more links
-                                // that morning arrived the other way round and followed.
-                                //
-                                // `window_id` is the application's main window, just checked
-                                // against the workspace being followed to, so it is also
-                                // the window to hand focus to on arrival.
-                                workspace_reconciliator::send_notification(
-                                    m_idx,
-                                    w_idx,
-                                    WindowManagerEvent::FocusChange(
-                                        notification,
-                                        process_id,
-                                        Some(window_id),
-                                    ),
-                                );
-                                needs_reconciliation = true;
-                            }
+                            // Name the window this was decided on, not the one the
+                            // report arrived with.
+                            //
+                            // AXApplicationActivated is about an application, so it
+                            // arrives naming no window, and the reconciliator takes a
+                            // trigger that names no window for one that has outlived
+                            // it: it declines, and starts its cooldown. The NSWorkspace
+                            // activation for the same click, which does name the
+                            // window, lands inside that cooldown and is thrown away.
+                            // macOS delivers the two in no fixed order, so opening a
+                            // link in a browser that lives on another workspace
+                            // followed it when the NSWorkspace report won the race and
+                            // did nothing at all when it lost. Measured over two days:
+                            // every one of the 32 workspace changes made here was
+                            // raised by an NSWorkspace or a main-window report, all 4
+                            // activation reports that reached the reconciliator were
+                            // declined, and nothing was raised after any of them. One
+                            // was a link from VS Code into Brave, and the user went
+                            // through four workspaces looking for it; three more links
+                            // that morning arrived the other way round and followed.
+                            //
+                            // `window_id` is the application's main window, just checked
+                            // against the workspace being followed to, so it is also
+                            // the window to hand focus to on arrival.
+                            workspace_reconciliator::send_notification(
+                                m_idx,
+                                w_idx,
+                                WindowManagerEvent::FocusChange(
+                                    notification,
+                                    process_id,
+                                    Some(window_id),
+                                ),
+                            );
+                            needs_reconciliation = true;
                         }
+                    }
+                } else {
+                    // An application whose window is parked on a hidden workspace can have no main
+                    // window to ask for when it comes to the front, but the notification may still
+                    // say which window it is about, and that is enough to follow it
+                    tracing::debug!(
+                        "{notification} for process {process_id}: no main window to ask for"
+                    );
+
+                    // The same checks as following a main window, above.
+                    if let Some(window_id) = event.window_id()
+                        && let Some((m_idx, w_idx)) = self.known_window_ids.get(&window_id).cloned()
+                        && should_follow_focus_to_workspace(
+                            background_main_window_change,
+                            self.focused_workspace()?.contains_window(window_id),
+                            true,
+                            activation_of_focused_application,
+                        )
+                        && self.workspace_still_holds_window(m_idx, w_idx, window_id)
+                        && !workspace_reconciliator::focus_was_ours(window_id, event.process_id())
+                        && self.focus_change_is_the_user_asking()
+                    {
+                        workspace_reconciliator::send_notification(m_idx, w_idx, event);
+                        needs_reconciliation = true;
                     }
                 }
 
@@ -1355,15 +1415,23 @@ impl WindowManager {
                 }
             }
             WindowManagerEvent::ResizeStart(_, _, window_id) => {
-                let workspace = self.focused_workspace_mut()?;
-                if let Some(container) = workspace.focused_container()
-                    && let Some(window) = container.focused_window()
-                {
-                    let window = window.clone();
-                    let new_position = Rect::from(MacosApi::window_rect(&window.element)?);
+                // AXWindowResized fires again and again through a drag; only the first frame is
+                // the one the drag started from
+                let already_recorded = matches!(
+                    *self.pending_resize_op,
+                    Some((wid, Some(_))) if wid == window_id
+                );
 
-                    let pending_resize_op = Arc::make_mut(&mut self.pending_resize_op);
-                    *pending_resize_op = Option::from((window_id, Some(new_position)));
+                if !already_recorded {
+                    let workspace = self.focused_workspace()?;
+                    if let Some(container) = workspace.container_for_window(window_id)
+                        && let Some(window) = container.windows().iter().find(|w| w.id == window_id)
+                    {
+                        let started_from = Rect::from(MacosApi::window_rect(&window.element)?);
+
+                        let pending_resize_op = Arc::make_mut(&mut self.pending_resize_op);
+                        *pending_resize_op = Option::from((window_id, Some(started_from)));
+                    }
                 }
             }
             WindowManagerEvent::ResizeEnd(_, _, window_id) => {
@@ -1372,7 +1440,7 @@ impl WindowManager {
                 let pending_resize_op = Arc::make_mut(&mut self.pending_resize_op);
                 *pending_resize_op = None;
 
-                if let Some((wid, Some(new_position))) = pending {
+                if let Some((wid, Some(started_from))) = pending {
                     // If the window handles don't match then something went wrong and the pending resize
                     // is not related to this current resize, if so abort this operation.
                     if wid != window_id {
@@ -1383,64 +1451,15 @@ impl WindowManager {
                         );
                     }
 
-                    let workspace = self.focused_workspace_mut()?;
-                    let focused_container_idx = workspace.focused_container_idx();
-
-                    if let Some(container) = workspace.focused_container()
-                        && let Some(window) = container.focused_window()
+                    let workspace = self.focused_workspace()?;
+                    if workspace.tile
+                        && let Some(container) = workspace.container_for_window(window_id)
+                        && let Some(window) = container.windows().iter().find(|w| w.id == window_id)
                     {
-                        let window = window.clone();
+                        let ended_at = Rect::from(MacosApi::window_rect(&window.element)?);
 
-                        let old_position = *workspace
-                            .latest_layout
-                            .get(focused_container_idx)
-                            .unwrap_or(&Rect::default());
-
-                        let workspace = self.focused_workspace_mut()?;
-                        if workspace.tile && workspace.contains_managed_window(window.id) {
-                            let resize = Rect {
-                                left: new_position.left - old_position.left,
-                                top: new_position.top - old_position.top,
-                                right: new_position.right - old_position.right,
-                                bottom: new_position.bottom - old_position.bottom,
-                            };
-
-                            tracing::info!("resizing with mouse");
-                            let mut ops = vec![];
-
-                            macro_rules! resize_op {
-                                ($coordinate:expr, $comparator:tt, $direction:expr) => {{
-                                    let adjusted = $coordinate * 2;
-                                    let sizing = if adjusted $comparator 0 {
-                                        Sizing::Decrease
-                                    } else {
-                                        Sizing::Increase
-                                    };
-
-                                    ($direction, sizing, adjusted.abs())
-                                }};
-                            }
-
-                            if resize.left != 0 {
-                                ops.push(resize_op!(resize.left, >, OperationDirection::Left));
-                            }
-
-                            if resize.top != 0 {
-                                ops.push(resize_op!(resize.top, >, OperationDirection::Up));
-                            }
-
-                            if resize.right != 0 && (resize.left == 0) {
-                                ops.push(resize_op!(resize.right, <, OperationDirection::Right));
-                            }
-
-                            if resize.bottom != 0 && (resize.top == 0) {
-                                ops.push(resize_op!(resize.bottom, <, OperationDirection::Down));
-                            }
-
-                            for (edge, sizing, delta) in ops {
-                                self.resize_window(edge, sizing, delta, true)?;
-                            }
-
+                        tracing::info!("resizing with mouse");
+                        if self.resize_by_drag(window_id, started_from, ended_at)? {
                             self.update_focused_workspace(false, false)?;
                         }
                     }
@@ -1514,5 +1533,159 @@ impl WindowManager {
         if let Err(error) = self.lay_out_without_remembered_positions() {
             tracing::error!("UNWATCHED could not lay everything out again: {error}");
         }
+    }
+}
+
+/// Whether a notification that the application with this process id came to the front is out of
+/// date, which it is if some other application is in front now.
+///
+/// An application can be told to come to the front, and a while later tell komorebi that it did,
+/// by which time another one has been told to, so what it says is no longer true. Nothing is out
+/// of date if what is in front is not known, which leaves things as they were.
+fn is_stale_focus_notification(frontmost: Option<i32>, process_id: i32) -> bool {
+    frontmost.is_some_and(|frontmost| frontmost != process_id)
+}
+
+/// Whether a notification says that an application came to the front, when the window that is
+/// focused here is one of its own.
+///
+/// The application reports its main window, which is not necessarily the one komorebi focused: it
+/// can be another of its windows, parked on another workspace or beside the focused one. That is
+/// komorebi's own focus coming back, not a request to move it, unlike a window of the application
+/// being chosen, which is said with `AXMainWindowChanged`.
+fn is_activation_of_application(
+    notification: SystemNotification,
+    focused_window_process_id: Option<i32>,
+    process_id: i32,
+) -> bool {
+    matches!(
+        notification,
+        SystemNotification::AppKitWorkspace(
+            AppKitWorkspaceNotification::NSWorkspaceDidActivateApplicationNotification
+        ) | SystemNotification::Accessibility(AccessibilityNotification::AXApplicationActivated)
+    ) && focused_window_process_id == Some(process_id)
+}
+
+/// Whether an application coming to the front should take komorebi to the workspace that has the
+/// window it names. Not when the notification is stale, nor when the window is already on the
+/// workspace that is showing, nor when it is only the application saying which of its windows is
+/// its main one.
+///
+/// The FocusChange handler passes `background_main_window_change` as `stale`: only a main-window
+/// change from the background is too stale to follow to another workspace. See there.
+fn should_follow_focus_to_workspace(
+    stale: bool,
+    is_on_current_workspace: bool,
+    window_is_known: bool,
+    activation_of_focused_application: bool,
+) -> bool {
+    !stale && !is_on_current_workspace && window_is_known && !activation_of_focused_application
+}
+
+/// Whether the container of the window a notification names should take the focus, when the window
+/// is on the workspace that is showing.
+fn should_refocus_container(
+    stale: bool,
+    is_on_current_workspace: bool,
+    activation_of_focused_application: bool,
+) -> bool {
+    is_on_current_workspace && !stale && !activation_of_focused_application
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_application_that_is_in_front_is_followed() {
+        assert!(!is_stale_focus_notification(Some(79469), 79469));
+    }
+
+    #[test]
+    fn an_application_that_is_not_in_front_any_more_is_not() {
+        // Beeper says that it came to the front after Slack has
+        assert!(is_stale_focus_notification(Some(96328), 79469));
+    }
+
+    #[test]
+    fn nothing_is_stale_when_it_is_not_known_what_is_in_front() {
+        assert!(!is_stale_focus_notification(None, 79469));
+    }
+
+    const ACTIVATED: SystemNotification = SystemNotification::AppKitWorkspace(
+        AppKitWorkspaceNotification::NSWorkspaceDidActivateApplicationNotification,
+    );
+    const MAIN_WINDOW_CHANGED: SystemNotification =
+        SystemNotification::Accessibility(AccessibilityNotification::AXMainWindowChanged);
+
+    #[test]
+    fn an_activation_of_the_application_with_the_focused_window_is_recognised() {
+        // WezTerm (875) says it came to the front while one of its windows is focused here
+        assert!(is_activation_of_application(ACTIVATED, Some(875), 875));
+        assert!(is_activation_of_application(
+            SystemNotification::Accessibility(AccessibilityNotification::AXApplicationActivated),
+            Some(875),
+            875
+        ));
+    }
+
+    #[test]
+    fn an_activation_of_another_application_is_not() {
+        // Beeper (868) comes to the front while one of Zen's (833) windows is focused here
+        assert!(!is_activation_of_application(ACTIVATED, Some(833), 868));
+        assert!(!is_activation_of_application(ACTIVATED, None, 868));
+    }
+
+    #[test]
+    fn choosing_a_window_of_the_focused_application_is_not_an_activation() {
+        assert!(!is_activation_of_application(
+            MAIN_WINDOW_CHANGED,
+            Some(875),
+            875
+        ));
+    }
+
+    #[test]
+    fn a_window_known_on_another_workspace_is_followed() {
+        assert!(should_follow_focus_to_workspace(false, false, true, false));
+    }
+
+    #[test]
+    fn a_stale_notification_is_not_followed() {
+        assert!(!should_follow_focus_to_workspace(true, false, true, false));
+    }
+
+    #[test]
+    fn a_window_on_the_workspace_that_is_showing_is_not_followed() {
+        assert!(!should_follow_focus_to_workspace(false, true, true, false));
+    }
+
+    #[test]
+    fn another_window_of_the_application_whose_window_is_focused_is_not_followed() {
+        // WezTerm (875) is told to focus window 51 here and reports its main window, 939, which
+        // is parked on another workspace: that is not a request to go there
+        assert!(!should_follow_focus_to_workspace(false, false, true, true));
+    }
+
+    #[test]
+    fn a_window_on_the_workspace_that_is_showing_takes_the_focus() {
+        assert!(should_refocus_container(false, true, false));
+    }
+
+    #[test]
+    fn a_stale_notification_does_not_take_the_focus() {
+        assert!(!should_refocus_container(true, true, false));
+    }
+
+    #[test]
+    fn a_window_that_is_not_on_the_workspace_that_is_showing_does_not_take_the_focus() {
+        assert!(!should_refocus_container(false, false, false));
+    }
+
+    #[test]
+    fn another_window_of_the_application_whose_window_is_focused_does_not_take_the_focus() {
+        // WezTerm (875) is told to focus window 51 here and reports its main window, 939, which is
+        // beside it on the same workspace: the focus stays on 51
+        assert!(!should_refocus_container(false, true, true));
     }
 }
