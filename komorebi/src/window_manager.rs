@@ -1723,6 +1723,56 @@ impl WindowManager {
         true
     }
 
+    /// What to do about focus once windows of the focused workspace have closed, given how
+    /// many containers it had before they went.
+    ///
+    /// Called wherever a closed window is reaped: the Destroy event for it, and the reaper's
+    /// check on every mouse-up and key-up, which can get to the window first.
+    pub fn hand_focus_back_after_closing(&self, windows_before: usize) -> eyre::Result<()> {
+        let windows_now = self
+            .focused_workspace()
+            .map(|workspace| workspace.containers().len())
+            .unwrap_or(0);
+
+        // if the workspace is now empty (last window was closed), activate Finder
+        // instead of letting an app on another workspace take focus (technically
+        // the other app will take focus first, but this ensures that _eventually_
+        // i.e. quicker than the user can recognize, Finder will be the focused app)
+        if windows_before > 0 && self.focused_workspace()?.containers().is_empty() {
+            tracing::debug!(
+                "workspace is now empty, activating Finder to prevent unwanted workspace switch"
+            );
+            MacosApi::activate_finder();
+        } else if windows_now < windows_before
+            // Not while a full-screen Space is in front: focusing anything on
+            // the main Space makes macOS switch back to it, out of the video.
+            // A reap followed by this focus is what pulled the user out on
+            // 2026-11-14 (16:46:32.8, focus on 27443 43ms after `REAPED`);
+            // that reap no longer happens, but another window of the same
+            // application closing while the video plays would do the same. See
+            // `native_fullscreen_in_front`.
+            && !self.native_fullscreen_in_front()
+        {
+            // Windows are still here, so focus belongs to one of them.
+            //
+            // macOS hands focus back to whatever the user was in before, which is
+            // often an application on another workspace; left alone, that is where
+            // focus stays, on a window they cannot even see. The empty case above
+            // reaches for Finder for want of anything better -- here there is
+            // something better, and it is right in front of them.
+            let mouse_follows_focus = self.mouse_follows_focus;
+
+            if let Ok(workspace) = self.focused_workspace()
+                && let Some(container) = workspace.focused_container()
+                && let Some(window) = container.focused_window()
+            {
+                let _ = window.focus(mouse_follows_focus);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Whether the user is in a macOS full-screen Space right now -- a video, a game --
     /// where komorebi has to keep its hands off everything.
     ///

@@ -95,9 +95,28 @@ pub(crate) fn handle_notification(
             // This must not move any window: it is handled as soon as the button goes up, ahead
             // of the events queued for the end of a drag, and a window put back on its tile
             // would be measured against where it was dragged from, which is backwards
-            for window_id in invalid_window_ids(wm, is_valid)? {
+            let invalid = invalid_window_ids(wm, is_valid)?;
+            if invalid.is_empty() {
+                return Ok(());
+            }
+
+            // A window closed with a click or a key press can be reaped here before its
+            // Destroy event is handled: this thread hears of the click as it happens, asking
+            // the application about the window waits until it has finished closing it, and
+            // the Destroy event then waits for this thread to let go of the window manager.
+            // Whatever the Destroy arm does once a window here has closed therefore has to
+            // happen here too, or the focus macOS hands to another workspace is followed
+            // there. See `WindowManager::hand_focus_back_after_closing`.
+            let windows_before = wm
+                .focused_workspace()
+                .map(|workspace| workspace.containers().len())
+                .unwrap_or(0);
+
+            for window_id in invalid {
                 reap_window(wm, window_id)?;
             }
+
+            wm.hand_focus_back_after_closing(windows_before)?;
         }
     }
 
