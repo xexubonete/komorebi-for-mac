@@ -6680,6 +6680,40 @@ mod tests {
         assert_eq!(ids, vec![1, 3]);
     }
 
+    fn selected_window(wm: &WindowManager) -> Option<u32> {
+        wm.focused_workspace()
+            .unwrap()
+            .focused_container()
+            .and_then(|container| container.focused_window())
+            .map(|window| window.id)
+    }
+
+    #[test]
+    fn test_a_mouse_up_that_reaps_a_window_before_the_selected_one_keeps_the_selection() {
+        // Reaping empties the container in place and laying out prunes it without moving the
+        // selection, which then sat on the window after the one the user was in -- and the
+        // focus handed back after a close went there.
+        let (mut wm, _context) = tiled(DefaultLayout::UltrawideVerticalStack, &[1, 2, 3]);
+        wm.focused_workspace_mut().unwrap().focus_container(1);
+        assert_eq!(selected_window(&wm), Some(2));
+
+        reaper::handle_notification(&mut wm, ReaperNotification::MouseUpKeyUp, |w| w.id != 1)
+            .unwrap();
+
+        assert_eq!(selected_window(&wm), Some(2));
+    }
+
+    #[test]
+    fn test_a_mouse_up_that_reaps_the_selected_window_steps_back_like_a_destroy() {
+        let (mut wm, _context) = tiled(DefaultLayout::UltrawideVerticalStack, &[1, 2, 3]);
+        wm.focused_workspace_mut().unwrap().focus_container(1);
+
+        reaper::handle_notification(&mut wm, ReaperNotification::MouseUpKeyUp, |w| w.id != 2)
+            .unwrap();
+
+        assert_eq!(selected_window(&wm), Some(1));
+    }
+
     #[test]
     fn test_the_first_step_of_a_drag_is_part_of_the_drag() {
         // AXWindowResized is reported after the edge has already moved, so the frame recorded as

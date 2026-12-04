@@ -112,8 +112,34 @@ pub(crate) fn handle_notification(
                 .map(|workspace| workspace.containers().len())
                 .unwrap_or(0);
 
+            // Where the selection was. Reaping empties containers in place and laying out
+            // prunes them without moving the selection, which can leave it on a neighbour --
+            // the window that would then be focused. The Destroy arm removes the window
+            // instead, which steps back to the container before it; this does the same.
+            let (selected_window, selected_idx) = wm
+                .focused_workspace()
+                .map(|workspace| {
+                    (
+                        workspace
+                            .focused_container()
+                            .and_then(|container| container.focused_window())
+                            .map(|window| window.id),
+                        workspace.focused_container_idx(),
+                    )
+                })
+                .unwrap_or((None, 0));
+
             for window_id in invalid {
                 reap_window(wm, window_id)?;
+            }
+
+            if let Ok(workspace) = wm.focused_workspace_mut() {
+                match selected_window {
+                    Some(window_id) if workspace.contains_window(window_id) => {
+                        workspace.focus_container_by_window(window_id)?;
+                    }
+                    _ => workspace.focus_container(selected_idx.saturating_sub(1)),
+                }
             }
 
             wm.hand_focus_back_after_closing(windows_before)?;
