@@ -272,12 +272,8 @@ fn lay_out_for_new_geometry(wm: &Arc<Mutex<WindowManager>>) {
 
         let failed = {
             let mut wm = wm.lock();
-            let mouse_follows_focus = wm.mouse_follows_focus;
-            let mut failed = None;
 
-            crate::window::forget_all_positions();
-
-            for monitor in wm.monitors_mut() {
+            for monitor in wm.monitors() {
                 tracing::warn!(
                     "DISPLAY laying out {} ({}) for a work area of {}x{}",
                     monitor.device,
@@ -285,13 +281,9 @@ fn lay_out_for_new_geometry(wm: &Arc<Mutex<WindowManager>>) {
                     monitor.work_area_size.right,
                     monitor.work_area_size.bottom
                 );
-
-                if let Err(error) =
-                    monitor.load_focused_workspace_without_taking_focus(mouse_follows_focus)
-                {
-                    failed = Some(error);
-                }
             }
+
+            let failed = wm.lay_out_without_remembered_positions().err();
 
             if let Err(error) = border_manager::destroy_all_borders() {
                 tracing::error!("failed to take the borders down after a display change: {error}");

@@ -41,7 +41,15 @@ use color_eyre::eyre::OptionExt;
 use parking_lot::Mutex;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use tracing::instrument;
+
+/// Whether komorebi has turned events away since it last laid everything out: while
+/// paused behind the lock screen, or while a macOS full-screen Space was in front.
+///
+/// See [`WindowManager::catch_up_after_being_unwatched`].
+static UNWATCHED: AtomicBool = AtomicBool::new(false);
 
 #[tracing::instrument]
 pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
@@ -99,49 +107,6 @@ pub fn listen_for_events(wm: Arc<Mutex<WindowManager>>) {
 impl WindowManager {
     #[instrument(skip_all)]
     pub fn process_event(&mut self, event: WindowManagerEvent) -> eyre::Result<()> {
-        if matches!(event, WindowManagerEvent::ScreenLock(_, _)) {
-            let application = self.application(event.process_id())?;
-            if application.name().unwrap_or_default() == "loginwindow" {
-                tracing::debug!("pausing while screen is locked");
-                self.is_paused = true;
-            }
-        }
-
-        if matches!(event, WindowManagerEvent::ScreenUnlock(_, _)) {
-            let application = self.application(event.process_id())?;
-            if application.name().unwrap_or_default() == "loginwindow" {
-                tracing::debug!("unpausing on screen unlock");
-                self.is_paused = false;
-            }
-        }
-
-        if self.is_paused {
-            tracing::trace!("ignoring while paused");
-            return Ok(());
-        }
-
-        if matches!(event, WindowManagerEvent::SpaceChange(_, _))
-            && let Some(space_id) = &self.space_id
-            && let Some(current_space_id) = current_space_id()
-        {
-            if *space_id == current_space_id {
-                border_manager::send_notification(None, None, false);
-            } else {
-                border_manager::destroy_all_borders()?;
-            }
-
-            return Ok(());
-        }
-
-        if let Some(space_id) = &self.space_id
-            && let Some(current_space_id) = current_space_id()
-            && *space_id != current_space_id
-        {
-            tracing::trace!("ignoring events and commands while not on space {space_id}");
-            border_manager::destroy_all_borders()?;
-            return Ok(());
-        }
-
         // A window that moved or resized is no longer necessarily where komorebi left it,
         // so the remembered position stops being trustworthy -- unless the move was
         // komorebi's own, which is the case that used to erase the cache on every single
@@ -160,6 +125,17 @@ impl WindowManager {
         // Being wrong in the cautious direction costs one round trip on the next
         // placement. Being wrong the other way leaves a window somewhere it should not
         // be, so anything not positively identified as komorebi's own is treated as news.
+        //
+        // This comes before anything below can turn the event away -- the pause while the
+        // screen is locked, and the check for being on komorebi's own Space, which fails
+        // for as long as something is in macOS full screen. Those decide whether komorebi
+        // *acts*; a record of where a window is goes stale all the same. It used to sit
+        // behind them, so a move made in either moment was thrown away unread, the record
+        // of having parked the window outlived the parking, and every workspace change
+        // after that skipped the window as already parked. See
+        // `catch_up_after_being_unwatched` for what that looked like.
+        let mut moved_by_someone_else = None;
+
         if let Some(id) = event.window_id() {
             match event {
                 WindowManagerEvent::MoveStart(_, _, _)
@@ -172,20 +148,70 @@ impl WindowManager {
 
                     if user_moved_it || !crate::window::absorb_self_move_echo(id) {
                         crate::window::forget_position(id);
-
-                        // A border is a separate window drawn around this one, and it
-                        // only moves when the border thread is told to look again. Told
-                        // for komorebi's own moves, because those end a command -- but a
-                        // window that resizes itself ends nothing, so the border stayed
-                        // where the window used to be, and nothing ever came to correct
-                        // it. It is a border round nothing until the user happens to
-                        // trigger an update.
-                        border_manager::send_notification(None, Some(id), false);
+                        moved_by_someone_else = Some(id);
                     }
                 }
 
                 _ => {}
             }
+        }
+
+        if matches!(event, WindowManagerEvent::ScreenLock(_, _)) {
+            let application = self.application(event.process_id())?;
+            if application.name().unwrap_or_default() == "loginwindow" {
+                tracing::debug!("pausing while screen is locked");
+                self.is_paused = true;
+            }
+        }
+
+        if matches!(event, WindowManagerEvent::ScreenUnlock(_, _)) {
+            let application = self.application(event.process_id())?;
+            if application.name().unwrap_or_default() == "loginwindow" {
+                tracing::debug!("unpausing on screen unlock");
+                self.is_paused = false;
+            }
+        }
+
+        if self.is_paused {
+            UNWATCHED.store(true, Ordering::SeqCst);
+            tracing::trace!("ignoring while paused");
+            return Ok(());
+        }
+
+        if matches!(event, WindowManagerEvent::SpaceChange(_, _))
+            && let Some(space_id) = &self.space_id
+            && let Some(current_space_id) = current_space_id()
+        {
+            if *space_id == current_space_id {
+                self.catch_up_after_being_unwatched(&event);
+                border_manager::send_notification(None, None, false);
+            } else {
+                UNWATCHED.store(true, Ordering::SeqCst);
+                border_manager::destroy_all_borders()?;
+            }
+
+            return Ok(());
+        }
+
+        if let Some(space_id) = &self.space_id
+            && let Some(current_space_id) = current_space_id()
+            && *space_id != current_space_id
+        {
+            UNWATCHED.store(true, Ordering::SeqCst);
+            tracing::trace!("ignoring events and commands while not on space {space_id}");
+            border_manager::destroy_all_borders()?;
+            return Ok(());
+        }
+
+        self.catch_up_after_being_unwatched(&event);
+
+        // A border is a separate window drawn around this one, and it only moves when the
+        // border thread is told to look again. Told for komorebi's own moves, because
+        // those end a command -- but a window that resizes itself ends nothing, so the
+        // border stayed where the window used to be, and nothing ever came to correct it.
+        // It is a border round nothing until the user happens to trigger an update.
+        if let Some(id) = moved_by_someone_else {
+            border_manager::send_notification(None, Some(id), false);
         }
 
         let mut rule_debug = RuleDebug::default();
@@ -1442,5 +1468,51 @@ impl WindowManager {
         crate::session::save(self);
 
         Ok(())
+    }
+
+    /// Lay everything out again if komorebi has just spent a while turning events away.
+    ///
+    /// While the screen is locked komorebi is paused, and while a macOS full-screen Space
+    /// is in front it ignores everything that does not happen on its own Space. Both are
+    /// right about *acting*, but windows go on moving in those moments, and a parked
+    /// window -- one pixel of it on screen -- is exactly the kind macOS and applications
+    /// pull back into view.
+    ///
+    /// Nothing put those windows back. The record of having parked them outlived the
+    /// parking (see the top of `process_event`), `Window::hide` trusted it, and the window
+    /// stayed where it had been put: full size, at the top-left corner, behind every other
+    /// window and over the strip at the top of the screen where sketchybar draws, until
+    /// the user went to its workspace and the layout moved it for other reasons. Reported
+    /// again and again with WhatsApp right after unlocking, and caught live on 2026-12-04
+    /// with Brave (UTC; an hour earlier than the clock on the wall):
+    ///
+    /// * 16:29:08.98 -- "YouTube Music" (window 773, workspace 4) parked at -1675,0, and
+    ///   recorded as parked there.
+    /// * 16:29:12 to 16:29:37 -- Brave's other window (79) in full screen with a video,
+    ///   on a Space of its own.
+    /// * 16:33:19 -- 773 found at 0,0 1676x1026, not in full screen, not minimised. Every
+    ///   workspace change since 16:29:47 had parked the other Brave window and logged it,
+    ///   and never once 773: each one took the record's word that it was already parked.
+    ///   `komorebic retile` at 16:43 did not move it either, since that only lays out the
+    ///   workspace being shown.
+    ///
+    /// So the first event komorebi handles after turning any away -- the unlock, the
+    /// return to its own Space, or whatever comes next if the Space was still misreported
+    /// when that notification arrived -- puts every window where the layout says it
+    /// belongs, parked ones included, asking each where it really is. A window moved after
+    /// that is reported as usual, its record is dropped, and the next workspace change
+    /// parks it. Grep marker: UNWATCHED.
+    fn catch_up_after_being_unwatched(&mut self, event: &WindowManagerEvent) {
+        if !UNWATCHED.swap(false, Ordering::SeqCst) {
+            return;
+        }
+
+        tracing::warn!(
+            "UNWATCHED until {event}: windows may have moved unseen, laying every monitor out again"
+        );
+
+        if let Err(error) = self.lay_out_without_remembered_positions() {
+            tracing::error!("UNWATCHED could not lay everything out again: {error}");
+        }
     }
 }

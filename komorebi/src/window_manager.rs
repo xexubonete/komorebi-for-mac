@@ -1763,6 +1763,40 @@ impl WindowManager {
         away_from_our_space || MacosApi::foreground_is_native_fullscreen()
     }
 
+    /// Lay every monitor out again -- the focused workspace into its cells, every other
+    /// workspace parked beside the screen -- without trusting anything komorebi remembers
+    /// about where it left its windows.
+    ///
+    /// This is for the moments after komorebi could not see the windows, and so cannot
+    /// know what moved them: a display change (see `lay_out_for_new_geometry`), the
+    /// session coming back from the lock screen, and the desktop coming back from a
+    /// full-screen Space (see `catch_up_after_being_unwatched` in `process_event`). Moves
+    /// made in those moments are never reported, so the record of having parked a window
+    /// outlives the parking, and `Window::hide` trusts that record and moves on: the
+    /// window stays wherever macOS or its application put it, full size behind everything
+    /// else, until its own workspace is shown and the layout moves it for other reasons.
+    ///
+    /// Every monitor is tried even if one fails, so a display Accessibility is not
+    /// answering for yet does not leave the others as they were; the last error is
+    /// returned. Focus is left alone: none of these moments is the user asking for
+    /// anything.
+    pub fn lay_out_without_remembered_positions(&mut self) -> eyre::Result<()> {
+        crate::window::forget_all_positions();
+
+        let mouse_follows_focus = self.mouse_follows_focus;
+        let mut failed = None;
+
+        for monitor in self.monitors_mut() {
+            if let Err(error) =
+                monitor.load_focused_workspace_without_taking_focus(mouse_follows_focus)
+            {
+                failed = Some(error);
+            }
+        }
+
+        failed.map_or(Ok(()), Err)
+    }
+
     /// Whether the index still describes where this window lives.
     ///
     /// `known_window_ids` is a snapshot. `update_known_window_ids` rebuilds it whole, but
