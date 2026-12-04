@@ -11,7 +11,7 @@ Tiling window management for macOS. **This is a personal fork**, not the origina
 > apply** — read the [upstream README](https://github.com/LGUG2Z/komorebi-for-mac#readme)
 > and [`LICENSE.md`](LICENSE.md).
 
-`mac-tweaks` sits about 50 commits ahead of `upstream/master`, across roughly 4,700 lines.
+`mac-tweaks` sits about 75 commits ahead of `upstream/master`, merged up to date with it.
 It is a daily driver, not a proposal: everything here exists because something misbehaved
 on a real desk with a laptop screen and an external monitor.
 
@@ -35,9 +35,11 @@ on a real desk with a laptop screen and an external monitor.
 - **Swapping displays keeps every window on its workspace.** With the lid closed, the TV
   and the built-in panel take turns: one goes, the other comes, and the count stays at one.
   Upstream took a matching count to mean nothing had changed and kept laying windows out
-  for the screen that had gone. The monitor now takes on the display that replaced it, and
-  once the displays have been quiet for three seconds (and the screen is unlocked) the
-  visible workspace is laid out for it and the others are parked beside its edge.
+  for the screen that had gone (it has since fixed that too; this branch keeps its own
+  version). The monitor now takes on the display that replaced it, and once the displays
+  have been quiet for three seconds (and the screen is unlocked) every workspace is given
+  the new work area, the visible one is laid out for it and the others are parked beside
+  its edge.
 
 ### Windows that refuse to be resized
 
@@ -307,7 +309,8 @@ h/j/k/l` to move, `ctrl + t` to float, `ctrl + f` for monocle. The file is comme
 git remote add upstream https://github.com/LGUG2Z/komorebi-for-mac.git
 git fetch upstream
 git log --oneline upstream/master..HEAD   # what this branch adds
-git rebase upstream/master                # expect conflicts; these are deep changes
+git log --oneline HEAD..upstream/master   # what upstream has that this branch does not
+git merge upstream/master                 # merge, never rebase: this history is published
 ```
 
 ## Licensing
