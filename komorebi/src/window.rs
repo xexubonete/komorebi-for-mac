@@ -1330,25 +1330,27 @@ impl Window {
         // things happen in here and only measurement says which one it is.
         let focus_started = std::time::Instant::now();
 
-        // Activating the application is turned away by the window server as an expired request once
-        // the user has typed or clicked since komorebi started, and the application in front stays
-        // there, so the window server is asked directly first. That is only for as long as it
-        // works: when it does not, this is the way it always was.
-        if !skylight::set_front_process(self.application.process_id, self.id) {
-            match self.running_application() {
-                Ok(running_application) => {
-                    running_application
-                        .activateWithOptions(NSApplicationActivationOptions::empty());
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        "failed to get running application for {} ({:?}): {error}",
-                        self.application.process_id,
-                        self.application.name()
-                    );
-                }
+        // The application is activated the way it always was, and the window server is only asked
+        // directly when that activation does not land (see `skylight::follow_up_activation`):
+        // asked first, it brings the process forward but leaves the keyboard on the window the
+        // application used last. What is in front is read before anything is asked, so that the
+        // follow-up can tell an activation that never landed from one that was overtaken.
+        let front_before = skylight::front_process();
+
+        match self.running_application() {
+            Ok(running_application) => {
+                running_application.activateWithOptions(NSApplicationActivationOptions::empty());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "failed to get running application for {} ({:?}): {error}",
+                    self.application.process_id,
+                    self.application.name()
+                );
             }
         }
+
+        skylight::follow_up_activation(self.application.process_id, self.id, front_before);
 
         let stage_activate = focus_started.elapsed();
         let t = std::time::Instant::now();

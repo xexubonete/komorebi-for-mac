@@ -129,6 +129,11 @@ The whole point of these was a workspace change that felt slow.
 - Windows that declare no subrole are left out of the grid.
 - Hidden windows are parked *beside* the screen rather than below it.
 - Windows are never reaped while the screen is covered.
+- Focusing a window gives it the keyboard again. Upstream brings the application forward
+  through the window server, which leaves the keys on the window the application used last
+  while the border moves. Here the application is activated the usual way, and the window
+  server is only asked when that activation has not landed 200ms later (`FOCUS activation`
+  in the log).
 
 ---
 
